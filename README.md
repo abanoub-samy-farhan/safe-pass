@@ -1,12 +1,15 @@
 # safe-pass
-a go cli Tool for handling password management using Redis database for storing the local encrypted passwords. Not only password, you can safe any kind of secret keys and tokens for later use, all in a secure and safe mannar for your convenice :).
 
-NOTE: This is still a beta version of the cli, if you faced any problems please reported through and issue or if you wish to contribute that's completely welcomed, see [Contribution](#contribution).
+A Go tool for managing passwords, API keys and tokens. Secrets are AES-256 encrypted and stored in a local Redis/Valkey database behind a master password. It ships with an animated terminal interface built on [Bubble Tea](https://github.com/charmbracelet/bubbletea), and every action is also available as a plain CLI command for scripting.
+
+NOTE: This is still a beta version. If you run into problems please open an issue, and contributions are welcome, see [Contribution](#contribution).
 
 # Table of Content
 
 - [Installation](#installation)
 - [Usage](#usage)
+- [Themes](#themes)
+- [Keybindings](#keybindings)
 - [Commands](#commands)
 - [Examples](#examples)
 - [Contribution](#contribution)
@@ -15,140 +18,136 @@ NOTE: This is still a beta version of the cli, if you faced any problems please 
 
 ## Installation
 
-First, you have to have `go` installed and added to your `PATH` so that you can work easily this go project.
-Next you have to set the path for `go` in the `setup.sh` file (use `which go` to know the path for go like this).
-```bash
-$ which go
-/usr/local/go/bin/go
-```
+You need `go` (1.24+) and a Redis-compatible database listening on `localhost:6379`.
 
-Copy it, and paste it here
-```bash
-# Enter your Go binary path (use `which go` to find it if necessary)
-GO= 
-```
-Easy installation just by running the setup file as a root:
+### Arch Linux
+
+Arch replaced `redis` with [`valkey`](https://valkey.io) (a drop-in compatible fork) in the official repos:
 
 ```bash
-$ sudo bash setup_redis.sh # if you don't have redis installed
-$ sudo bash setup_envfile # must do
-$ sudo bash setup.sh
-```
-or you can do the `setup` mannually if you would like using the following commands.
-```bash
+$ sudo pacman -S --needed go valkey wl-clipboard xclip
+$ sudo systemctl enable --now valkey
 $ git clone https://github.com/abanoub-samy-farhan/safe-pass
 $ cd safe-pass
-$ go build
-$ go install
-$ mv /path/to/go/bin/safe-pass /usr/local/bin # or any path that's included in the $PATH of the system, to know them do `echo $PATH`
+$ sudo bash setup.sh       # builds as your user, installs to /usr/local/bin
+$ sudo safe-pass init      # creates the encryption key and your master password
 ```
 
-Now before using the tool, there are some environment variables that has to be settled up. all are found in the `setup_envfile.sh` and `setup_redis.sh` (for ensuring you have redis running on your machine).
-
-Before using the tool, the master key has to be setup that can only be done using the root user by running 
+### Debian / Ubuntu
 
 ```bash
-sudo safe-pass init
-```
-or if you didn't placed the binary into accessible path to your root system either using `setup.sh` or mannually you can use this (it's more recommended to put your binary in accessible path for ease of use)
-```bash
-sudo $GOPATH/bin/safe-pass init 
+$ sudo bash setup_redis.sh # installs and starts redis (detects pacman too)
+$ sudo bash setup.sh
+$ sudo safe-pass init
 ```
 
-Also, for autocompleting feature, you have to run this command for setting up your envorinement according to your system:
+### Manually
 
-- Linux (Ubuntu):
 ```bash
-$ sudo safe-pass completion bash | sudo tee /etc/bash_completion.d/safe-pass > /dev/null
+$ go build -o safe-pass .
+$ sudo install -Dm755 safe-pass /usr/local/bin/safe-pass
+$ sudo safe-pass init
+```
+
+`init` creates `~/.config/safe-pass/.env` (a random 256-bit `KEY` and the `BACKUP` directory) if it does not exist, then asks for your master password. Keep the `.env` file safe: without its `KEY` your secrets and backups cannot be decrypted.
+
+Optional environment variables (in the shell or in the `.env` file):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `REDIS_ADDR` | `localhost:6379` | address of Redis/Valkey |
+| `REDIS_PASSWORD` | _(empty)_ | password of Redis/Valkey |
+
+**Clipboard:** on Wayland `wl-clipboard` is used, on X11 `xclip` or `xsel`.
+
+**Shell completion:**
+
+```bash
+$ safe-pass completion bash | sudo tee /usr/share/bash-completion/completions/safe-pass > /dev/null  # Arch
+$ safe-pass completion bash | sudo tee /etc/bash_completion.d/safe-pass > /dev/null                # Debian/Ubuntu
+$ safe-pass completion zsh  | sudo tee /usr/share/zsh/site-functions/_safe-pass > /dev/null
+$ safe-pass completion fish > ~/.config/fish/completions/safe-pass.fish
 ```
 
 ## Usage
 
-The safe-pass is a command line utility for managing sensitive data such as passwords, keys and tokens. It uses a redis database for storing the data, and provides a simple and secure way to interact with the data.
+Run `safe-pass` with no arguments to open the interactive interface:
 
-The tool is designed to be used from the command line, and provides a number of commands to add, list, retrieve and delete data from the database.
+- **Splash and lock screen**: an animated logo, then a padlock card. A wrong password shakes the card; the right one unlocks it.
+- **Vault**: category tabs with a sliding underline, items that slide in one after another, fuzzy search with `/`, and a detail pane on wide terminals. Revealing a secret shows a "decoding" animation.
+- **Editor**: add or edit entries, with category autocomplete, an animated focus highlight, inline validation, a built-in generator (`ctrl+g`) and a live strength meter.
+- **Generator**: cryptographically secure passwords, a length slider, class toggles, entropy and strength.
+- **Backups**: create encrypted snapshots and restore them, choosing to skip or overwrite existing entries.
 
+Screens slide in with spring physics, and notifications pop in from the right. Copied secrets are cleared from the clipboard after 30 seconds (as long as safe-pass is still open), and the vault locks itself after 5 minutes without input.
 
-The available commands are:
+Once you unlock, a session stays valid for 5 minutes, so CLI commands run without asking for the password again.
 
-- `add`: Add a password, key or token to the database.
-- `show`: copies the selected entry to the clipboard using interactive cli tools.
-- `delete`: Delete a password, key or token from the database.
-- `passgen`: Password Generator for making the user's life easier by simply hitting the generation, specifing some flags like:
-    - `-l --length`: Determine the length of the password
-    - `-s --special-characters`: Determine wether the password contains special characters or not
-    - `-n --numbers`: Determine wether the password contains numbers or not
+## Themes
 
+The interface uses one accent color on neutral greys (red only for errors). Cyan is the default. Presets: `cyan`, `blue`, `green`, `purple`, `pink`, `orange`, `mono`, or any `#RRGGBB`.
+
+```bash
+$ safe-pass theme              # list themes, the active one is marked
+$ safe-pass theme green        # change & remember it
+$ safe-pass theme '#FF8800'    # custom color
+$ safe-pass --theme purple     # just for this run
+```
+
+You can also press `t` in the vault to cycle through the presets live, or set `SAFEPASS_THEME=green` in your environment or in `~/.config/safe-pass/.env`. Priority: `--theme` → `SAFEPASS_THEME` → saved theme → cyan.
+
+## Keybindings
+
+| Screen | Keys |
+| --- | --- |
+| Vault | `↑/↓` move · `←/→` or `tab` category · `enter` copy · `space` reveal · `a` add · `e` edit · `d` delete · `/` search · `g` generator · `b` backups · `t` theme · `L` lock · `q` quit |
+| Editor | `tab/↓` next field · `shift+tab/↑` previous · `ctrl+g` generate · `ctrl+r` show/hide · `ctrl+s` save · `esc` cancel |
+| Generator | `space` regenerate · `←/→` length ±1 · `[ ]` length ±8 · `n` numbers · `s` symbols · `x` no look-alikes · `enter` copy · `a` save to vault |
+| Backups | `↑/↓` move · `n` new backup · `enter` restore · `esc` back |
+| Dialogs | `←/→` choose · `enter` confirm · `y`/`n` · `esc` cancel |
 
 ## Commands
 
-### `add`
-| Command | Description | Flags |
-| --- | --- | --- |
-| `safe-pass add [password\|key\|token] -c <category> -d <domain> -t <tag>` | Add a password, key or token to the database, NOTE: Don't include hyphins in category, domain or tag | `-c --category`, `-d --domain`, `-t --tag` |
+| Command | Description |
+| --- | --- |
+| `safe-pass` | open the interactive interface |
+| `safe-pass add [secret] -c <category> -d <domain> -t <tag>` | add a secret; without a secret it opens the form, and it also reads a secret from a pipe |
+| `safe-pass show [-c ...] [-d ...] [-t ...] [--print]` | pick an entry and copy it; with flags it copies directly (or prints it with `--print`) |
+| `safe-pass list` | list entries (never prints secrets) |
+| `safe-pass edit [new-secret] -c ... -d ... -t ...` | change a secret; opens the interface without arguments |
+| `safe-pass delete -c ... -d ... -t ... [-y]` | delete a secret; opens the interface without flags |
+| `safe-pass passgen [-l n] [-s] [-n] [-x]` | generate a password; interactive without flags, prints only the password when piped |
+| `safe-pass backup` | create an encrypted, gzip-compressed snapshot |
+| `safe-pass restore` | choose a snapshot to restore (interactive) |
+| `safe-pass theme [name\|#RRGGBB]` | list or change the accent color |
+| `sudo safe-pass init` | create the key and set or replace the master password |
 
 > [!WARNING]
-> names of categories, domains and tags should not contain the characters `-` or `:`
-
-### `show`
-| Command | Description |
-| --- | --- |
-| `safe-pass show` | Copies a single entry to the clipboard |
-
-### `delete`
-| Command | Description | Flags |
-| --- | --- | --- |
-| `safe-pass delete -c <category> -d <domain> -t <tag>` | Delete a password, key or token from the database | `-c --category`, `-d --domain`, `-t --tag` |
-
-### `edit` (deprecated)
-| Command | Description | Flags |
-| --- | --- | --- |
-| `safe-pass edit -c <category> -d <domain> -t <tag>` | Edit a password, key or token from the database | `-c --category`, `-d --domain`, `-t --tag` |
-
-
-### `passgen`
-| Command | Description | Flags |
-| --- | --- | --- |
-| `safe-pass passgen -l <length> -s <special-characters> -n <numbers>` | Password Generator for making the user's life easier by simply hitting the generation, specifing some flags like: `-l --length`, `-s --special-characters`, `-n --numbers` | `-l --length`, `-s --special-characters`, `-n --numbers` |
-
-### `backup`
-| Command | Description |
-| --- | --- |
-| `safe-pass backup` | Backup the entire database to a file |
-
-### `restore`
-| Command | Description |
-| --- | --- |
-| `safe-pass restore` | Restore the database from a backup file |
+> Category, domain and tag names cannot contain `-` or `:`. Missing values default to category `passwords` and tag `default`.
 
 ## Examples
 
 ```bash
-# Generating some passwords
-$ safe-pass passgen -l 12 -s true -n true
+# open the TUI
+$ safe-pass
 
-Password: zN7^Tr%H4Vjy
-Password is copied to your clipboard
+# generate & store in one go
+$ safe-pass passgen -l 24 -s -n | safe-pass add -d github -t work
+✓ Saved github:work (passwords)
 
-$ safe-pass add 'Newpassword2910' -c password -d example.com -t work
+# copy straight to the clipboard, or print for scripts
+$ safe-pass show -d github -t work
+✓ Copied github:work (passwords) to your clipboard
+$ export GH_TOKEN=$(safe-pass show -c tokens -d github -t cli --print)
 
-Your Data is saved successfully!
-Run `safe-pass show` to view it
-
-$ safe-pass show 
-Use the arrow keys to navigate: ↓ ↑ → ← 
-? Select a category to show: : 
-  ▸ passwords
-    tokens
+$ safe-pass list
+◆ passwords
+  github:work
+◆ tokens
+  github:cli
 
 $ safe-pass backup
-Backup is created at: /home/abanoub-aziz/.config/safe-pass/backups/safe-pass-2025-08-21:18:11:01.bin
-
-$ safe-pass restore
-Search: █
-? Select a backup file to restore: : 
-  ▸ safe-pass-2025-08-21:18:11:01.bin.gz
-
+✓ Backed up 2 secrets to ~/.config/safe-pass/backups/safe-pass-2026-12-04:18:11:01.bin.gz
 ```
 
 ## Contribution
@@ -164,6 +163,7 @@ Contributions are welcome! If you'd like to contribute to this project just cont
 - [x] Retrive data: returning the password of the requested domain.
 - [x] Export Data: the user could export all data found in the database in an easy formatted form (such as `JSON` or `TXT`)
 - [ ] Cross-platform compatibility: Making the tool opperating for both `windows` and `linux`. Starting with linux tho.
+- [x] Interactive Bubble Tea TUI with animations
 - [x] Restoring Data from snapshots exported before
 
 ## License

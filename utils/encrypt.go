@@ -5,77 +5,58 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 )
 
-func EncryptData(data string) string {
-	
+// ErrNoKey is returned when the KEY environment variable is missing.
+var ErrNoKey = errors.New("encryption KEY is not set (run `sudo safe-pass init`)")
 
-	defer func () {
-		str := recover()
-		if str != nil {
-			fmt.Println(str)
-		}
-	}()
-
+func newGCM() (cipher.AEAD, error) {
 	key := []byte(os.Getenv("KEY"))
-	plaintext := []byte(data)
-	
+	if len(key) == 0 {
+		return nil, ErrNoKey
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("invalid encryption key: %w", err)
 	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		panic(err)
-	}
-
-	nonce := make([]byte, gcm.NonceSize())
-
-	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
-		panic("Error happend while generating a nonce" + err.Error())
-	}
-
-	ciphertext := gcm.Seal(nonce, nonce, plaintext, nil)
-
-	encrypted := hex.EncodeToString(ciphertext)
-	return encrypted
+	return cipher.NewGCM(block)
 }
 
-func DecryptData(encrypted string) string {
-
-
-	defer func() {
-		str := recover()
-		if str != nil {
-			fmt.Println(str)
-		}
-	}()
-
-	chipertext, _ := hex.DecodeString(encrypted);
-
-	key := []byte(os.Getenv("KEY"))
-
-	block, err := aes.NewCipher(key)
+// Encrypt seals data with AES-GCM using the KEY from the environment and
+// returns the hex encoded nonce+ciphertext.
+func Encrypt(data string) (string, error) {
+	gcm, err := newGCM()
 	if err != nil {
-		panic(err)
+		return "", err
 	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", fmt.Errorf("generating nonce: %w", err)
+	}
+	return hex.EncodeToString(gcm.Seal(nonce, nonce, []byte(data), nil)), nil
+}
 
-	gcm, err := cipher.NewGCM(block)
-
+// Decrypt reverses Encrypt.
+func Decrypt(encrypted string) (string, error) {
+	raw, err := hex.DecodeString(encrypted)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("corrupted data: %w", err)
 	}
-
-	nonce, ciphertext := chipertext[:gcm.NonceSize()], chipertext[gcm.NonceSize():]
-
-	plainText, err := gcm.Open(nil, nonce, ciphertext, nil)
+	gcm, err := newGCM()
 	if err != nil {
-		panic(err)
+		return "", err
 	}
-
-	return string(plainText)
+	if len(raw) < gcm.NonceSize() {
+		return "", errors.New("corrupted data: too short")
+	}
+	nonce, ciphertext := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return "", errors.New("decryption failed (wrong KEY?)")
+	}
+	return string(plain), nil
 }

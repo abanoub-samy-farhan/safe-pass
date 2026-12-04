@@ -1,57 +1,176 @@
 package cmd
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
+	"strings"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
+
+	"github.com/abanoub-samy-farhan/safe-pass/client"
+	"github.com/abanoub-samy-farhan/safe-pass/store"
+	"github.com/abanoub-samy-farhan/safe-pass/tui"
+	"github.com/abanoub-samy-farhan/safe-pass/utils"
 )
 
-type Field struct {
-	category string
-	domain   string
-	tag      string
+// annotation keys controlling the pre-run checks
+const (
+	annNoEnv  = "no-env"  // command does not need the env file
+	annNoAuth = "no-auth" // command does not need the master password
+)
+
+// CLI output styles follow the active theme (see applyCLIStyles).
+var (
+	okStyle, errStyle, hintStyle, codeStyle lipgloss.Style
+	boldStyle                               = lipgloss.NewStyle().Bold(true)
+)
+
+func applyCLIStyles() {
+	okStyle = tui.AccentStyle().Bold(true)
+	errStyle = tui.DangerStyle().Bold(true)
+	hintStyle = tui.MutedStyle()
+	codeStyle = tui.AccentStyle()
 }
 
-type JSONBack struct {
-	Data []JSONEntry `json:"data"`
+// setupTheme applies --theme, then SAFEPASS_THEME, then the saved theme.
+func setupTheme(cmd *cobra.Command) {
+	_ = utils.LoadEnv() // SAFEPASS_THEME may live in the .env file
+	spec, _ := cmd.Flags().GetString("theme")
+	if spec == "" {
+		spec = utils.LoadTheme()
+	}
+	if err := tui.SetTheme(spec); err != nil {
+		_ = tui.SetTheme("")
+		fmt.Fprintln(os.Stderr, tui.MutedStyle().Render("! "+err.Error()+", using cyan"))
+	}
+	applyCLIStyles()
 }
 
-type JSONEntry struct {
-	Key string `json:"key"`
-	Val string `json:"value"`
+// errSilent signals that the error was already printed.
+var errSilent = errors.New("")
+
+func success(format string, a ...any) {
+	fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf(format, a...))
 }
 
-var Reset = "\033[0m" 
-var Red = "\033[31m" 
-var Green = "\033[32m" 
-var Yellow = "\033[33m" 
-var Blue = "\033[34m" 
-var Magenta = "\033[35m" 
-var Cyan = "\033[36m" 
-var Gray = "\033[37m" 
-var White = "\033[97m"
+func failure(msg string, hints ...string) error {
+	fmt.Fprintln(os.Stderr, errStyle.Render("✗ ")+msg)
+	for _, h := range hints {
+		fmt.Fprintln(os.Stderr, "  "+hintStyle.Render(h))
+	}
+	return errSilent
+}
 
+// the vault handle shared by every sub-command
+var vault *store.Store
 
-// rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
 	Use:   "safe-pass",
-	Short: "A CLI app for securly storing passwords, keys and tokens for you :)",
-	Long: `safe-pass is a tool for managing sensitive data such as passwords, keys
-and tokens. It uses a redis database for storing the data, and provides a
-simple and secure way to interact with the data.`,
-	ValidArgs: []string{"add", "delete", "edit", "passgen", "show", "backup", "restore"},
-	Args: cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+	Short: "A local, encrypted vault for passwords, keys and tokens",
+	Long: `safe-pass keeps passwords, API keys and tokens AES-256 encrypted in a local
+Redis/Valkey database, behind a master password.
+
+Run it without arguments for the interactive interface.`,
+	SilenceUsage:  true,
+	SilenceErrors: true,
 }
 
+func isTTY() bool { return term.IsTerminal(int(os.Stdout.Fd())) }
+
+func preRun(cmd *cobra.Command, args []string) error {
+	setupTheme(cmd)
+	isCompletion := cmd.Name() == "completion" || (cmd.HasParent() && cmd.Parent().Name() == "completion")
+	if cmd.Annotations[annNoEnv] == "true" || isCompletion || cmd.Name() == "help" ||
+		cmd.Name() == cobra.ShellCompRequestCmd || cmd.Name() == cobra.ShellCompNoDescRequestCmd {
+		return nil
+	}
+	// the interactive root command shows its own animated lock screen
+	return openVault(cmd != rootCmd && cmd.Annotations[annNoAuth] != "true")
+}
+
+// openVault loads the config, checks the database and, when auth is true,
+// makes sure the vault is unlocked (asking for the master password if needed).
+func openVault(auth bool) error {
+	if vault != nil && !auth {
+		return nil
+	}
+	if vault == nil {
+		if err := utils.LoadEnv(); err != nil {
+			return failure("safe-pass is not configured yet.",
+				"Run "+codeStyle.Render("sudo safe-pass init")+" to create your key and master password.")
+		}
+		vault = store.Open()
+	}
+	ctx := context.Background()
+	if err := vault.Ping(ctx); err != nil {
+		return failure(fmt.Sprintf("Cannot reach the database at %s.", client.Addr()),
+			"Is Redis/Valkey running? On Arch Linux:",
+			codeStyle.Render("  sudo pacman -S valkey && sudo systemctl enable --now valkey"),
+			"On Debian/Ubuntu: "+codeStyle.Render("sudo bash setup_redis.sh"))
+	}
+	if ok, err := vault.HasMaster(ctx); err != nil || !ok {
+		return failure("No master password is configured.",
+			"Run "+codeStyle.Render("sudo safe-pass init")+" first.")
+	}
+	if !auth || vault.SessionActive(ctx) {
+		return nil
+	}
+	if !term.IsTerminal(int(os.Stdout.Fd())) && !term.IsTerminal(int(os.Stderr.Fd())) {
+		return failure("The vault is locked and there is no terminal to ask for the master password.",
+			"Unlock it first, e.g. by running "+codeStyle.Render("safe-pass list")+".")
+	}
+	ok, err := tui.Unlock(vault)
+	if err != nil {
+		return failure(err.Error())
+	}
+	if !ok {
+		return errSilent
+	}
+	return nil
+}
+
+// runTUI starts the full screen interface. Sub-commands have already
+// authenticated in preRun, so they skip the lock screen.
+func runTUI(cmd *cobra.Command, opts tui.Options) error {
+	if cmd != rootCmd {
+		opts.Unlocked, opts.NoSplash = true, true
+	}
+	if !isTTY() {
+		return failure("The interactive interface needs a terminal.")
+	}
+	res, err := tui.Run(vault, opts)
+	if err != nil {
+		return failure(err.Error())
+	}
+	if res.Message != "" {
+		fmt.Println(res.Message)
+	}
+	return nil
+}
+
+// Execute runs the CLI.
 func Execute() {
 	err := rootCmd.Execute()
+	if vault != nil {
+		vault.Close()
+	}
 	if err != nil {
+		if !errors.Is(err, errSilent) {
+			fmt.Fprintln(os.Stderr, errStyle.Render("✗ ")+err.Error())
+		}
 		os.Exit(1)
 	}
 }
 
 func init() {
-	rootCmd.Flags().BoolP("toggle", "t", false, "Help message for toggle")
+	applyCLIStyles()
+	rootCmd.PersistentFlags().String("theme", "", "accent color: "+strings.Join(tui.ThemeNames(), ", ")+" or #RRGGBB")
+	rootCmd.PersistentPreRunE = preRun
+	rootCmd.RunE = func(cmd *cobra.Command, args []string) error {
+		return runTUI(cmd, tui.Options{})
+	}
 }
-
-
